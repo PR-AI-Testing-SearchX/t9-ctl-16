@@ -8,29 +8,31 @@ use std::path::{Path, PathBuf};
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 
+use crate::media::MediaManager;
+
+pub(crate) mod audio;
 /// Error types for storage operations.
 pub mod error;
+pub(crate) mod files;
+pub mod media;
 /// Data models, configuration, and query types.
 pub mod models;
-pub(crate) mod schema;
-pub(crate) mod files;
-pub(crate) mod screenshots;
-pub(crate) mod audio;
-pub(crate) mod search;
 pub(crate) mod retention;
+pub(crate) mod schema;
+pub(crate) mod screenshots;
+pub(crate) mod search;
 
-pub use error::{StorageError, Result};
+pub use error::{Result, StorageError};
 pub use models::{
-    StorageConfig, ScreenshotMetadata, Screenshot,
-    AudioSegmentMetadata, AudioSegment,
-    SearchFilter, SearchResult, SearchSource,
-    CleanupStats, StorageStatus,
+    AudioSegment, AudioSegmentMetadata, CleanupStats, Screenshot, ScreenshotMetadata, SearchFilter,
+    SearchResult, SearchSource, StorageConfig, StorageStatus,
 };
 
 /// SQLite-backed storage engine for screenshots, audio, and full-text search.
 pub struct Storage {
     pub(crate) pool: Pool<SqliteConnectionManager>,
     pub(crate) base_dir: PathBuf,
+    media_mgr: MediaManager,
 }
 
 impl Storage {
@@ -49,6 +51,10 @@ impl Storage {
         let pool = tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(&base_dir)?;
 
+            // Harden base directory permissions.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&base_dir, std::fs::Permissions::from_mode(0o700))?;
+
             let pool = Pool::builder()
                 .max_size(pool_size)
                 .connection_customizer(Box::new(ConnectionCustomizer))
@@ -57,12 +63,23 @@ impl Storage {
             let conn = pool.get()?;
             schema::migrate(&conn)?;
 
+            // Harden DB file permissions.
+            let db_file = base_dir.join("chronicle.db");
+            if db_file.exists() {
+                std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o600))?;
+            }
+
             Ok::<_, StorageError>(pool)
         })
         .await??;
 
         let base_dir = config.base_dir;
-        Ok(Self { pool, base_dir })
+        let media_mgr = MediaManager::new(base_dir.clone())?;
+        Ok(Self {
+            pool,
+            base_dir,
+            media_mgr,
+        })
     }
 
     /// The root directory for the database file and media subdirectories.
@@ -70,14 +87,23 @@ impl Storage {
         &self.base_dir
     }
 
+    /// The media file manager for this storage instance.
+    pub fn media_manager(&self) -> &MediaManager {
+        &self.media_mgr
+    }
+
     // --- Screenshot operations ---
 
     /// Reserve a unique file path for a new screenshot image.
-    pub async fn allocate_screenshot_path(&self, timestamp: i64, display_id: &str) -> Result<PathBuf> {
-        let base_dir = self.base_dir.clone();
+    pub async fn allocate_screenshot_path(
+        &self,
+        timestamp: i64,
+        display_id: &str,
+    ) -> Result<PathBuf> {
+        let media_mgr = self.media_mgr.clone();
         let display_id = display_id.to_string();
         tokio::task::spawn_blocking(move || {
-            files::allocate_path(&base_dir, timestamp, &display_id, "screenshots", "heif")
+            media_mgr.allocate_path("screenshots", timestamp, &display_id, "heif")
         })
         .await?
     }
@@ -131,10 +157,10 @@ impl Storage {
 
     /// Reserve a unique file path for a new audio segment.
     pub async fn allocate_audio_path(&self, timestamp: i64, source: &str) -> Result<PathBuf> {
-        let base_dir = self.base_dir.clone();
+        let media_mgr = self.media_mgr.clone();
         let source = source.to_string();
         tokio::task::spawn_blocking(move || {
-            files::allocate_path(&base_dir, timestamp, &source, "audio", "opus")
+            media_mgr.allocate_path("audio", timestamp, &source, "opus")
         })
         .await?
     }
@@ -214,6 +240,7 @@ impl Storage {
     /// Delete records and media files older than the configured retention period.
     pub async fn run_cleanup(&self) -> Result<CleanupStats> {
         let pool = self.pool.clone();
+        let media_mgr = self.media_mgr.clone();
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
             let retention_days: i64 = match conn.query_row(
@@ -238,7 +265,7 @@ impl Storage {
                 Err(rusqlite::Error::QueryReturnedNoRows) => 30,
                 Err(e) => return Err(e.into()),
             };
-            retention::run_cleanup(&conn, retention_days)
+            retention::run_cleanup(&conn, &media_mgr, retention_days)
         })
         .await?
     }
@@ -246,10 +273,10 @@ impl Storage {
     /// Remove media files on disk that have no matching database record.
     pub async fn sweep_orphans(&self) -> Result<CleanupStats> {
         let pool = self.pool.clone();
-        let base_dir = self.base_dir.clone();
+        let media_mgr = self.media_mgr.clone();
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            let bytes_freed = retention::sweep_orphans(&conn, &base_dir)?;
+            let bytes_freed = retention::sweep_orphans(&conn, &media_mgr)?;
             Ok(CleanupStats {
                 bytes_freed,
                 ..CleanupStats::default()
@@ -263,34 +290,31 @@ impl Storage {
     /// Gather aggregate statistics about the database and on-disk storage.
     pub async fn status(&self) -> Result<StorageStatus> {
         let pool = self.pool.clone();
-        let base_dir = self.base_dir.clone();
+        let media_mgr = self.media_mgr.clone();
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
 
-            let screenshot_count: u64 = conn
-                .query_row("SELECT COUNT(*) FROM screenshots", [], |row| {
+            let screenshot_count: u64 =
+                conn.query_row("SELECT COUNT(*) FROM screenshots", [], |row| {
                     row.get::<_, i64>(0).map(|v| v as u64)
                 })?;
 
-            let audio_segment_count: u64 = conn
-                .query_row("SELECT COUNT(*) FROM audio_segments", [], |row| {
+            let audio_segment_count: u64 =
+                conn.query_row("SELECT COUNT(*) FROM audio_segments", [], |row| {
                     row.get::<_, i64>(0).map(|v| v as u64)
                 })?;
 
             // Find oldest entry across both tables
-            let oldest_screenshot: Option<i64> = conn
-                .query_row(
-                    "SELECT MIN(timestamp) FROM screenshots",
-                    [],
-                    |row| row.get(0),
-                )?;
+            let oldest_screenshot: Option<i64> =
+                conn.query_row("SELECT MIN(timestamp) FROM screenshots", [], |row| {
+                    row.get(0)
+                })?;
 
-            let oldest_audio: Option<i64> = conn
-                .query_row(
-                    "SELECT MIN(start_timestamp) FROM audio_segments",
-                    [],
-                    |row| row.get(0),
-                )?;
+            let oldest_audio: Option<i64> = conn.query_row(
+                "SELECT MIN(start_timestamp) FROM audio_segments",
+                [],
+                |row| row.get(0),
+            )?;
 
             let oldest_entry = match (oldest_screenshot, oldest_audio) {
                 (Some(s), Some(a)) => Some(s.min(a)),
@@ -300,21 +324,35 @@ impl Storage {
             };
 
             // DB file size (include WAL and SHM sidecars)
-            let db_path = base_dir.join("chronicle.db");
-            let db_size_bytes = std::fs::metadata(&db_path)
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let wal_size = std::fs::metadata(db_path.with_extension("db-wal"))
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let shm_size = std::fs::metadata(db_path.with_extension("db-shm"))
-                .map(|m| m.len())
-                .unwrap_or(0);
+            let db_path = media_mgr.base_dir().join("chronicle.db");
+            let db_size_bytes = match std::fs::metadata(&db_path) {
+                Ok(m) => m.len(),
+                Err(e) => {
+                    log::warn!("failed to read db metadata at {}: {}", db_path.display(), e);
+                    0
+                }
+            };
+            let wal_size = match std::fs::metadata(db_path.with_extension("db-wal")) {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    log::warn!("failed to read WAL metadata: {}", e);
+                    0
+                }
+                Err(_) => 0, // WAL file not existing is normal
+            };
+            let shm_size = match std::fs::metadata(db_path.with_extension("db-shm")) {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    log::warn!("failed to read SHM metadata: {}", e);
+                    0
+                }
+                Err(_) => 0,
+            };
             let db_size_bytes = db_size_bytes + wal_size + shm_size;
 
             // Total disk usage from screenshots/ and audio/ directories
-            let screenshots_size = files::dir_size(&base_dir.join("screenshots"));
-            let audio_size = files::dir_size(&base_dir.join("audio"));
+            let screenshots_size = media_mgr.dir_size("screenshots");
+            let audio_size = media_mgr.dir_size("audio");
             let total_disk_usage_bytes = db_size_bytes + screenshots_size + audio_size;
 
             Ok(StorageStatus {
@@ -355,7 +393,10 @@ impl r2d2::CustomizeConnection<rusqlite::Connection, rusqlite::Error> for Connec
     // foreign_keys, and busy_timeout are connection-persistent — they stick for
     // the lifetime of the connection and don't need to be re-applied on each
     // checkout.
-    fn on_acquire(&self, conn: &mut rusqlite::Connection) -> std::result::Result<(), rusqlite::Error> {
+    fn on_acquire(
+        &self,
+        conn: &mut rusqlite::Connection,
+    ) -> std::result::Result<(), rusqlite::Error> {
         schema::setup_connection(conn).map_err(|e| match e {
             StorageError::Database(e) => e,
             other => rusqlite::Error::ModuleError(other.to_string()),
@@ -505,6 +546,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_manager_returns_base_dir() {
+        let dir = tempdir().unwrap();
+        let config = StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = Storage::open(config).await.unwrap();
+        assert_eq!(storage.media_manager().base_dir(), dir.path());
+    }
+
+    #[tokio::test]
     async fn status_on_empty_db() {
         let dir = tempdir().unwrap();
         let config = StorageConfig {
@@ -517,5 +569,50 @@ mod tests {
         assert_eq!(status.screenshot_count, 0);
         assert_eq!(status.audio_segment_count, 0);
         assert_eq!(status.oldest_entry, None);
+    }
+
+    #[tokio::test]
+    async fn sweep_orphans_removes_untracked_files_on_startup() {
+        let dir = tempdir().unwrap();
+        let config = StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = Storage::open(config).await.unwrap();
+
+        // Simulate a crash: create an orphan file in the screenshots directory
+        let orphan_dir = dir.path().join("screenshots/2026/03/21");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        let orphan_file = orphan_dir.join("999_orphan.heif");
+        std::fs::write(&orphan_file, b"orphan data").unwrap();
+        assert!(orphan_file.exists());
+
+        // Run sweep (what startup would do)
+        let stats = storage.sweep_orphans().await.unwrap();
+        assert!(stats.bytes_freed > 0, "should have freed orphan bytes");
+        assert!(!orphan_file.exists(), "orphan file should be deleted");
+    }
+
+    #[tokio::test]
+    async fn status_handles_metadata_errors_gracefully() {
+        let dir = tempdir().unwrap();
+        let config = StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = Storage::open(config).await.unwrap();
+
+        // Delete the database file and its sidecars to simulate metadata read failure
+        let db_path = dir.path().join("chronicle.db");
+        std::fs::remove_file(&db_path).unwrap();
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+
+        // status() should still succeed (returning 0 for unreadable fields)
+        let status = storage.status().await.unwrap();
+        assert_eq!(
+            status.db_size_bytes, 0,
+            "should report 0 for missing db file"
+        );
     }
 }

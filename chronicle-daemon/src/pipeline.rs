@@ -54,6 +54,17 @@ async fn process_frame(
     // so briefly blocking the task is acceptable.
     encode_heif(frame.sample_buffer.inner(), &image_path, HEIF_QUALITY)?;
 
+    // Harden file permissions (encode_heif writes directly, bypassing MediaManager)
+    if let Err(e) = storage.media_manager().harden_file(&image_path) {
+        if let Err(del_err) = storage.media_manager().delete_file(&image_path) {
+            log::error!(
+                "failed to harden {} and cleanup also failed: {del_err}",
+                image_path.display()
+            );
+        }
+        return Err(e.into());
+    }
+
     // 5. Insert DB record — clean up the HEIF file if this fails so we
     //    don't accumulate orphaned files on disk.
     let row_id = match storage
@@ -72,7 +83,7 @@ async fn process_frame(
     {
         Ok(id) => id,
         Err(e) => {
-            let _ = std::fs::remove_file(&image_path);
+            let _ = storage.media_manager().delete_file(&image_path);
             return Err(e.into());
         }
     };
@@ -99,10 +110,7 @@ async fn process_frame(
 /// Run OCR on stored screenshots and index the extracted text.
 ///
 /// Runs until the OCR channel closes (capture→store loop exited).
-pub async fn ocr_loop(
-    storage: Arc<Storage>,
-    mut ocr_rx: mpsc::Receiver<(i64, PathBuf)>,
-) {
+pub async fn ocr_loop(storage: Arc<Storage>, mut ocr_rx: mpsc::Receiver<(i64, PathBuf)>) {
     while let Some((row_id, image_path)) = ocr_rx.recv().await {
         let path = image_path.clone();
         let result = tokio::task::spawn_blocking(move || extract_text(&path)).await;
@@ -184,7 +192,9 @@ async fn process_audio_segment(
     // 2. Move from staging to permanent location (atomic rename, same filesystem).
     //    rename(2) on the same filesystem is a metadata-only operation (microseconds).
     //    Both directories are under the Chronicle data dir, so no cross-mount copy.
-    std::fs::rename(&segment.path, &dest_path)?;
+    storage
+        .media_manager()
+        .move_file(&segment.path, &dest_path)?;
 
     // 3. Insert DB record — clean up dest file if insert fails
     match storage
@@ -208,7 +218,7 @@ async fn process_audio_segment(
             Ok(())
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&dest_path);
+            let _ = storage.media_manager().delete_file(&dest_path);
             Err(e.into())
         }
     }
@@ -251,21 +261,20 @@ mod tests {
 
     /// Path to the OCR test fixture with known text.
     fn sample_text_image() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("crates/ocr/tests/fixtures/sample-text.png")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("crates/ocr/tests/fixtures/sample-text.png")
     }
 
     /// Path to the OCR test fixture with no text (blank).
     fn blank_image() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("crates/ocr/tests/fixtures/blank.png")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("crates/ocr/tests/fixtures/blank.png")
     }
 
     #[tokio::test]
     async fn ocr_loop_stores_extracted_text() {
         let (storage, _dir) = temp_storage().await;
         let image_path = sample_text_image();
-        let row_id = insert_test_screenshot(&storage, image_path.to_str().unwrap(), 1_700_000_000_000).await;
+        let row_id =
+            insert_test_screenshot(&storage, image_path.to_str().unwrap(), 1_700_000_000_000).await;
 
         let (ocr_tx, ocr_rx) = mpsc::channel(32);
         ocr_tx.try_send((row_id, image_path)).unwrap();
@@ -279,17 +288,15 @@ mod tests {
             "expected OCR text to be stored for screenshot with known text"
         );
         let text = screenshot.ocr_text.unwrap();
-        assert!(
-            !text.is_empty(),
-            "expected non-empty OCR text"
-        );
+        assert!(!text.is_empty(), "expected non-empty OCR text");
     }
 
     #[tokio::test]
     async fn ocr_loop_skips_empty_text() {
         let (storage, _dir) = temp_storage().await;
         let image_path = blank_image();
-        let row_id = insert_test_screenshot(&storage, image_path.to_str().unwrap(), 1_700_000_001_000).await;
+        let row_id =
+            insert_test_screenshot(&storage, image_path.to_str().unwrap(), 1_700_000_001_000).await;
 
         let (ocr_tx, ocr_rx) = mpsc::channel(32);
         ocr_tx.try_send((row_id, image_path)).unwrap();
@@ -309,10 +316,12 @@ mod tests {
     async fn ocr_loop_continues_on_missing_image() {
         let (storage, _dir) = temp_storage().await;
         let missing_path = PathBuf::from("/nonexistent/image.png");
-        let row_id_bad = insert_test_screenshot(&storage, "/nonexistent/image.png", 1_700_000_002_000).await;
+        let row_id_bad =
+            insert_test_screenshot(&storage, "/nonexistent/image.png", 1_700_000_002_000).await;
 
         let image_path = sample_text_image();
-        let row_id_good = insert_test_screenshot(&storage, image_path.to_str().unwrap(), 1_700_000_003_000).await;
+        let row_id_good =
+            insert_test_screenshot(&storage, image_path.to_str().unwrap(), 1_700_000_003_000).await;
 
         let (ocr_tx, ocr_rx) = mpsc::channel(32);
         // Send bad path first, then good path
@@ -368,7 +377,10 @@ mod tests {
 
         audio_store_loop(storage.clone(), rx).await;
 
-        assert!(!staging_file.exists(), "staging file should have been moved");
+        assert!(
+            !staging_file.exists(),
+            "staging file should have been moved"
+        );
 
         let audio = storage.get_audio_segment(1).await.unwrap();
         assert_eq!(audio.start_timestamp, 1_700_000_000_000);
@@ -425,6 +437,45 @@ mod tests {
         let (_tx, rx) = mpsc::channel::<CompletedSegment>(16);
         drop(_tx);
         audio_store_loop(storage, rx).await;
+    }
+
+    #[tokio::test]
+    async fn audio_store_loop_hardens_file_permissions() {
+        use chronicle_audio::{AudioSource, CompletedSegment};
+        use std::os::unix::fs::PermissionsExt;
+
+        let (storage, dir) = temp_storage().await;
+
+        let staging_dir = dir.path().join("audio-staging");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        let staging_file = staging_dir.join("perm_test.opus");
+        // Write with permissive mode so we can verify the move tightens it
+        std::fs::write(&staging_file, b"perm test data").unwrap();
+        std::fs::set_permissions(&staging_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let segment = CompletedSegment {
+            source: AudioSource::Microphone,
+            path: staging_file.clone(),
+            start_timestamp: 1_700_000_100_000,
+            end_timestamp: 1_700_000_130_000,
+        };
+
+        let (tx, rx) = mpsc::channel(16);
+        tx.send(segment).await.unwrap();
+        drop(tx);
+
+        audio_store_loop(storage.clone(), rx).await;
+
+        let audio = storage.get_audio_segment(1).await.unwrap();
+        let perm_path = std::path::Path::new(&audio.audio_path);
+        assert!(perm_path.exists(), "permanent audio file should exist");
+
+        let mode = std::fs::metadata(perm_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "audio file should be owner-only (0o600), got {:#o}",
+            mode
+        );
     }
 
     #[tokio::test]
